@@ -341,12 +341,16 @@ func NewTLSResolver(sd transport.StreamDialer, resolverAddr string, resolverName
 }
 
 // httpsIdleConnTimeout is how long a DNS-over-HTTPS resolver keeps an idle
-// connection, the same as [http.DefaultTransport].
-var httpsIdleConnTimeout = 90 * time.Second
+// connection. It is long enough to serve the burst of queries behind one
+// dial, and short enough that the connection closes before its first TCP
+// keepalive probe (net.Dialer's default is 15 s) and while a mobile radio
+// is still awake from those queries, rather than waking it again later.
+const httpsIdleConnTimeout = 5 * time.Second
 
 // NewHTTPSResolver creates a [Resolver] that implements the [DNS-over-HTTPS] protocol, using a [transport.StreamDialer]
 // to connect to the resolverAddr, and the url as the DoH template URI.
-// It uses an internal HTTP client that reuses connections when possible.
+// It uses an internal HTTP client that reuses connections when possible,
+// and closes a connection once it has been idle for 5 seconds.
 //
 // [DNS-over-HTTPS]: https://datatracker.ietf.org/doc/html/rfc8484
 func NewHTTPSResolver(sd transport.StreamDialer, resolverAddr string, url string) Resolver {
