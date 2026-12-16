@@ -19,10 +19,10 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -99,46 +99,104 @@ func TestUDPResolverCancelledWithoutDeadline(t *testing.T) {
 	queryCancelled(t, NewUDPResolver(&transport.UDPDialer{}, pc.LocalAddr().String()), received)
 }
 
-// A DNS-over-HTTPS resolver closes a connection that has been idle for
-// httpsIdleConnTimeout, rather than holding it until the server does.
+// A DNS-over-HTTPS resolver closes an idle connection before the dialer's
+// first TCP keepalive probe, rather than holding it until the server does.
 func TestHTTPSResolverClosesIdleConnections(t *testing.T) {
-	saved := httpsIdleConnTimeout
-	httpsIdleConnTimeout = 100 * time.Millisecond
-	defer func() { httpsIdleConnTimeout = saved }()
-
-	closed := make(chan struct{})
-	// The handler runs off the test goroutine, so it reports errors with
-	// t.Errorf and http.Error rather than require.
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		wire, err := answerDNS(r.Body)
-		if err != nil {
-			t.Errorf("DoH handler: %v", err)
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
+	// net.Dialer's default keepalive idle time.
+	const keepAliveIdle = 15 * time.Second
+	synctest.Test(t, func(t *testing.T) {
+		ln := newPipeListener()
+		closed := make(chan struct{})
+		var once sync.Once
+		srv := &http.Server{
+			// The handler runs off the test goroutine, so it reports errors with
+			// t.Errorf and http.Error rather than require.
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				wire, err := answerDNS(r.Body)
+				if err != nil {
+					t.Errorf("DoH handler: %v", err)
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/dns-message")
+				w.Write(wire)
+			}),
+			ConnState: func(_ net.Conn, state http.ConnState) {
+				if state == http.StateClosed {
+					once.Do(func() { close(closed) })
+				}
+			},
 		}
-		w.Header().Set("Content-Type", "application/dns-message")
-		w.Write(wire)
-	}))
-	var once sync.Once
-	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateClosed {
-			once.Do(func() { close(closed) })
-		}
-	}
-	srv.Start()
-	defer srv.Close()
+		go srv.Serve(ln)
+		defer srv.Close()
 
-	r := NewHTTPSResolver(&transport.TCPDialer{}, srv.Listener.Addr().String(), srv.URL+"/dns-query")
-	q, err := NewQuestion("example.com.", dnsmessage.TypeA)
-	require.NoError(t, err)
-	_, err = r.Query(context.Background(), *q)
-	require.NoError(t, err)
+		r := NewHTTPSResolver(ln, "doh.test:80", "http://doh.test/dns-query")
+		q, err := NewQuestion("example.com.", dnsmessage.TypeA)
+		require.NoError(t, err)
+		_, err = r.Query(context.Background(), *q)
+		require.NoError(t, err)
+		select {
+		case <-closed:
+		case <-time.After(keepAliveIdle):
+			t.Fatalf("the resolver kept its idle connection open for %v", keepAliveIdle)
+		}
+	})
+}
+
+// pipeListener is a [net.Listener] that is also a [transport.StreamDialer]:
+// each dial returns one end of a [net.Pipe] and Accept the other, so it works
+// inside a synctest bubble.
+type pipeListener struct {
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
+}
+
+func (l *pipeListener) DialStream(ctx context.Context, _ string) (transport.StreamConn, error) {
+	client, server := net.Pipe()
 	select {
-	case <-closed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the resolver kept its idle connection open")
+	case l.conns <- server:
+		return pipeStreamConn{client}, nil
+	case <-l.done:
+		client.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		client.Close()
+		return nil, ctx.Err()
 	}
 }
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
+
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }
+
+// pipeStreamConn makes a [net.Pipe] end a [transport.StreamConn]; a pipe has
+// no half-close, so either half closes it whole.
+type pipeStreamConn struct{ net.Conn }
+
+func (c pipeStreamConn) CloseRead() error  { return c.Close() }
+func (c pipeStreamConn) CloseWrite() error { return c.Close() }
 
 // answerDNS answers the DNS query in body with one A record.
 func answerDNS(body io.Reader) ([]byte, error) {
