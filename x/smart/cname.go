@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !unix
+//go:build !unix || (!cgo && !android && !ios)
 
 package smart
 
@@ -21,6 +21,9 @@ import (
 	"net"
 )
 
+// lookupCNAME uses Go's resolver, on non-unix systems and in unix builds
+// without cgo. Android and iOS are left out: Go's resolver doesn't work there
+// (see cname_unix.go), so a build of either without cgo must fail.
 func lookupCNAME(ctx context.Context, domain string) (string, error) {
 	return net.DefaultResolver.LookupCNAME(ctx, domain)
 }
