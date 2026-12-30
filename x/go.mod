@@ -42,7 +42,7 @@ require (
 	github.com/Psiphon-Labs/quic-go v0.0.0-20250318213212-301924cbe026 // indirect
 	github.com/Psiphon-Labs/utls v0.0.0-20250311210446-c1daf1ce55c1 // indirect
 	github.com/alexbrainman/sspi v0.0.0-20231016080023-1a75b4708caa // indirect
-	github.com/andybalholm/brotli v1.1.1 // indirect
+	github.com/andybalholm/brotli v1.2.7 // indirect
 	github.com/armon/go-proxyproto v0.0.0-20180202201750-5b7edb60ff5f // indirect
 	github.com/bifurcation/mint v0.0.0-20180306135233-198357931e61 // indirect
 	github.com/bits-and-blooms/bitset v1.10.0 // indirect
